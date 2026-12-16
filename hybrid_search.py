@@ -12,7 +12,6 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks
 from starlette.concurrency import run_in_threadpool
 import uvicorn
 
-from MMR_controller import SimpleMMRController
 from ai_search_open_platform import text_to_embedding
 from ai_search_open_platform_sparse import text_to_sparse
 import numpy as np
@@ -97,13 +96,6 @@ class ProductionHybridSearch:
         self.vector_search_url = "http://ha-cn-q9w4i0lth01.public.ha.aliyuncs.com/vector-service/multi-query"
         self.index_search_url = "http://ha-cn-q9w4i0lth01.public.ha.aliyuncs.com/vector-service/fetch"
         self.auth_header = "Basic YXpqX2JpZ2RhdGE6ZkkzXmNGMCpsSjEhbw=="
-        # 初始化MMR控制器
-        self.mmr_controller = SimpleMMRController()
-
-        # MMR配置
-        self.enable_mmr = True  # 是否启用MMR
-        # MMR平衡参数,准确性 : 多样性 = 7 : 3；Nacos缺配置时回退默认0.7，float()兼容字符串"0.7"
-        self.mmr_lambda = float(config_manager.get_knowledge_store_config().get("mmr_lambda") or 0.7)
 
     def get_random_value(self, value_list: Optional[List[Any]]) -> Optional[Any]:
         """
@@ -467,23 +459,7 @@ class ProductionHybridSearch:
             SearchResponse: 搜索响应
         """
         try:
-            # 判断是否应该应用MMR，开关需要开启
-            apply_mmr= self.enable_mmr and self.mmr_controller.should_apply_mmr(request_data)
-            original_top_k = request_data.return_top_k or self.top_k
-
-            # 如果需要MMR，修改返回数量为原来的两倍，并获取向量
-            if apply_mmr:
-                final_k = original_top_k   # 最终返回数量
-                # Nacos缺配置回退默认2倍；int()兼容字符串配置，
-                # 避免 original_top_k * None 抛 TypeError 或 * "2" 发生字符串重复
-                search_top_k = original_top_k * int(config_manager.get_knowledge_store_config().get("mmr_top") or 2)  # 搜索时获取更多结果
-                include_vector = True  # 需要获取向量
-                logger.info(f"启用MMR: 搜索{search_top_k}个结果，最终返回{final_k}个")
-            else:
-                search_top_k = original_top_k
-                final_k = original_top_k
-                include_vector = False
-                logger.info(f"不启用MMR: 搜索{search_top_k}个结果，直接返回")
+            top_k = request_data.return_top_k or self.top_k
 
             # 构建向量查询列表
             queries = []
@@ -621,8 +597,8 @@ class ProductionHybridSearch:
                 "tableName": self.default_table_name,
                 "queries": queries,
                 "mode": "min",
-                "topK": search_top_k,
-                "includeVector": include_vector,
+                "topK": top_k,
+                "includeVector": False,
                 "outputFields": [
                     "goods_code", "product_title", "channelno", "merchant_type", "leasemoldcode",
                     "is_relet", "relet_type", "category_all", "brand_name", "model_name",
@@ -664,38 +640,7 @@ class ProductionHybridSearch:
                 raw_items = vector_results.get('result', [])
                 logger.info(f"向量搜索成功，返回结果数量: {len(vector_results.get('result', []))}")
 
-                # 如果需要应用MMR
-                if apply_mmr and len(raw_items) > final_k:
-                    try:
-                        # 复用外层已计算的查询向量，避免重复调用 embedding 接口
-                        query_vector = query_embedding
-
-                        # 应用MMR重排
-                        reranked_items = self.mmr_controller.apply_mmr_reranking(
-                            items=raw_items,
-                            query_vector=query_vector,
-                            final_k=final_k,
-                            lambda_param=self.mmr_lambda
-                        )
-
-                        # 使用重排后的结果
-                        processed_results = self._process_results({
-                            "result": reranked_items,
-                        })
-                        logger.info(f"MMR重排完成: 从{len(raw_items)}个中选择{len(processed_results)}个")
-                    except Exception as e:
-                        logger.error(f"MMR重排失败，使用原始结果: {e}")
-                        # 如果MMR失败，使用原始结果的前final_k个
-                        processed_results = self._process_results({
-                            'result': raw_items[:final_k]
-                        })
-                else:
-                    # 不应用MMR，使用原始结果的前final_k个
-                    processed_results = self._process_results({"result": raw_items[:final_k]})
-
-
-                # # 处理向量搜索结果
-                # processed_results = self._process_results(vector_results)
+                processed_results = self._process_results({"result": raw_items[:top_k]})
 
                 # 构建响应
                 response_obj = SearchResponse(

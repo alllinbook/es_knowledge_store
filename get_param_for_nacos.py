@@ -5,7 +5,23 @@ import os
 from typing import Optional, Dict, Any
 import sys
 
+# 本地开发机若开启系统代理(如127.0.0.1:7897)，requests会经代理访问内网/云服务而被拒绝，
+# 此处将服务依赖的地址加入NO_PROXY强制直连(不影响其他域名继续走代理)
+_internal_hosts = (
+    "nacos-new.azj-middleware.svc.cluster.azj,"  # Nacos配置中心
+    "172.20.100.6,"                               # Nacos集群外入口
+    "default-0kh.platform-cn-shanghai.opensearch.aliyuncs.com,"  # OpenSearch embedding服务
+    "ha-cn-q9w4i0lth01.public.ha.aliyuncs.com"   # HA3向量检索引擎
+)
+_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+if "aliyuncs.com" not in _no_proxy:
+    os.environ["NO_PROXY"] = f"{_no_proxy},{_internal_hosts}" if _no_proxy else _internal_hosts
+    os.environ["no_proxy"] = os.environ["NO_PROXY"]
 
+# 阿里云SDK(darabonba)会显式读取进程环境变量HTTP_PROXY/HTTPS_PROXY并强制走代理，
+# 优先级高于NO_PROXY匹配规则；本项目全部外呼(内网/阿里云)均需直连，进程内直接移除代理环境变量
+for _k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+    os.environ.pop(_k, None)
 
 log_format = "%(asctime)s %(levelname)s %(filename)s-L%(lineno)d | %(message)s"
 logging.basicConfig(stream=sys.stdout, format=log_format, level=logging.INFO)
@@ -133,8 +149,6 @@ class NacosConfigManager:
             "host": self.config.get("knowledge_store").get("host"),
             "table_name": self.config.get("knowledge_store").get("table_name"),
             "is_debug": self.config.get("knowledge_store").get("is_debug"),
-            "mmr_top": self.config.get("knowledge_store").get("mmr_top"),
-            "mmr_lambda": self.config.get("knowledge_store").get("mmr_lambda"),
         }
 
 
