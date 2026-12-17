@@ -3,6 +3,7 @@ import ast
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import requests
 from typing import List, Any
 from fastapi import FastAPI, HTTPException, BackgroundTasks
@@ -137,7 +138,7 @@ class ProductionHybridSearch:
                 return default
             return str(value)
 
-        def safe_json(value, default=None):
+        def parse_json(value, default=None):
             """安全解析JSON字段：兼容 dict/list 对象、标准JSON字符串、单引号Python字典字符串"""
             if default is None:
                 default = {}
@@ -174,6 +175,13 @@ class ProductionHybridSearch:
                     f"around={text[max(0, err_pos - 50):err_pos + 50]!r}"
                 )
             return default
+
+        def safe_json(value):
+            parsed = parse_json(value)
+            # ResultItem 只接受字符串、字典或 None，数组以 JSON 文本保留。
+            if isinstance(parsed, list):
+                return json.dumps(parsed, ensure_ascii=False)
+            return parsed
 
         return ResultItem(
             goods_code=goods_code if goods_code else safe_str(get_field_value('goods_code')),
@@ -237,11 +245,7 @@ class ProductionHybridSearch:
                 )
                 # 检查响应状态
                 if response.status_code == 200:
-                    vector_results = response.json()
-                    raw_items = vector_results.get('result', [])
-                    logger.info(f"向量搜索成功，返回结果数量: {len(vector_results.get('result', []))}")
-
-                    processed_results = self._process_results({"result": raw_items})
+                    processed_results = self._process_results(response.json())
 
                     # 构建响应
                     response_obj = IndexSearchResponse(
@@ -328,11 +332,7 @@ class ProductionHybridSearch:
                 )
                 # 检查响应状态
                 if response.status_code == 200:
-                    vector_results = response.json()
-                    raw_items = vector_results.get('result', [])
-                    logger.info(f"向量搜索成功，返回结果数量: {len(vector_results.get('result', []))}")
-
-                    processed_results = self._process_results({"result": raw_items})
+                    processed_results = self._process_results(response.json())
 
                     # 构建响应
                     response_obj = IndexSearchResponse(
@@ -561,11 +561,7 @@ class ProductionHybridSearch:
 
             # 检查响应状态
             if response.status_code == 200:
-                vector_results = response.json()
-                raw_items = vector_results.get('result', [])
-                logger.info(f"向量搜索成功，返回结果数量: {len(vector_results.get('result', []))}")
-
-                processed_results = self._process_results({"result": raw_items[:top_k]})
+                processed_results = self._process_results(response.json())[:top_k]
 
                 # 构建响应
                 response_obj = SearchResponse(
@@ -605,73 +601,45 @@ class ProductionHybridSearch:
             raise HTTPException(status_code=500, detail=f"混合搜索失败: {str(e)}")
 
     def _process_results(self, raw_results: Any) -> List[ResultItem]:
-        """处理原始结果"""
-        if not raw_results:
-            return []
+        """校验响应结构，隔离无效商品，并按首次成功转换的顺序去重。"""
+        if isinstance(raw_results, str):
+            try:
+                raw_results = json.loads(raw_results)
+            except ValueError as exc:
+                raise HTTPException(status_code=502, detail="搜索服务响应格式异常") from exc
 
-        # logger.info(f"数据类型: {type(raw_results)}")
-        # logger.info(f"数据内容: {raw_results}")
+        if not isinstance(raw_results, dict) or not isinstance(raw_results.get("result"), list):
+            raise HTTPException(status_code=502, detail="搜索服务响应格式异常")
 
-        try:
-            # 如果 raw_results 是字符串，先解析为字典
-            if isinstance(raw_results, str):
-                data = json.loads(raw_results)
-            else:
-                data = raw_results
+        items = raw_results["result"]
+        processed = []
+        seen_goods_codes = set()
+        for index, item in enumerate(items):
+            try:
+                if not isinstance(item, dict):
+                    raise ValueError("商品记录格式异常")
+                fields = item.get("fields", {})
+                if not isinstance(fields, dict):
+                    raise ValueError("商品字段格式异常")
+                goods_code = item.get("id") or fields.get("goods_code")
+                if not isinstance(goods_code, str) or not goods_code.strip():
+                    raise ValueError("商品编码无效")
+                if goods_code in seen_goods_codes:
+                    continue
 
-            # 从解析后的数据中提取结果项
-            if isinstance(data, dict):
-                # 从字典中获取 result 字段
-                items = data.get('result', [])
-                logger.info(f"从 result 字段获取到 {len(items)} 条数据")
-            else:
-                logger.warning(f"未知的数据类型: {type(data)}")
-                items = []
+                result_item = self.map_search_result_to_response(
+                    fields, goods_code, item.get("namespace", "")
+                )
+            except Exception as exc:
+                logger.warning("跳过无效商品 index=%d error=%s", index, type(exc).__name__)
+                continue
 
-            processed = []
-            seen_goods_codes = set()
+            processed.append(result_item)
+            seen_goods_codes.add(goods_code)
 
-            for item in items:
-                # 注意：item 现在是字典，需要从 id 和 fields 中获取数据
-                if isinstance(item, dict):
-                    # 从 id 字段获取商品编码
-                    goods_code = item.get('id', '')
-                    qudao = item.get('namespace', '')
-
-                    # 从 fields 字段获取其他属性
-                    fields = item.get('fields', {})
-
-                    # 如果 fields 中有 goods_code，优先使用 fields 中的（但根据数据应该没有）
-                    if not goods_code:
-                        goods_code = fields.get('goods_code', '')
-
-                    # 客户端验证去重
-                    if goods_code and goods_code in seen_goods_codes:
-                        logger.warning(f"发现重复商品编码: {goods_code}")
-                        continue
-
-                    seen_goods_codes.add(goods_code)
-
-                    try:
-                        # 映射到响应格式，同时传递 id 和 fields 数据
-                        result_item = self.map_search_result_to_response(fields, goods_code, qudao)
-                        processed.append(result_item)
-                    except Exception as e:
-                        logger.error(f"映射商品 {goods_code} 失败，错误: {str(e)}")
-                        # 跳过这个商品，继续处理下一个
-                        continue
-                else:
-                    logger.warning(f"跳过无效的 item: {item}")
-
-            # logger.info(f"去重验证: 共处理 {len(items)} 条原始数据，去重后 {len(processed)} 条")
-            return processed
-
-        except json.JSONDecodeError as e:
-            logger.error(f"JSON 解析失败: {e}")
-            return []
-        except Exception as e:
-            logger.error(f"处理结果时发生错误: {e}")
-            return []
+        if items and not processed:
+            raise HTTPException(status_code=502, detail="搜索服务返回的商品全部解析失败")
+        return processed
 
 
 # 创建FastAPI应用和搜索实例
@@ -723,7 +691,7 @@ async def search_endpoint(request_data: SearchRequest, background_tasks: Backgro
     """
     搜索接口，支持异步后台存储日志
     """
-    start_time = time.time()
+    start_time = time.perf_counter()
     request_timestamp = request_data.request_param.request_timestamp
     response_data = None
     error_message = None
@@ -746,7 +714,8 @@ async def search_endpoint(request_data: SearchRequest, background_tasks: Backgro
         logger.info(f"接口响应数据: {response_data.model_dump()}")
 
         # 计算响应时间戳
-        response_timestamp = int(time.time()*1000)
+        response_timestamp = int(time.time() * 1000)
+        total_time_ms = (time.perf_counter() - start_time) * 1000
 
         # 准备请求参数日志数据
         request_params = {
@@ -798,13 +767,13 @@ async def search_endpoint(request_data: SearchRequest, background_tasks: Backgro
             response_params=response_params,
             request_timestamp=request_timestamp,
             response_timestamp=response_timestamp,
+            latency_ms=round(total_time_ms),
             status="success",
             error_message=None,
             result_count=result_count
         )
 
         # 计算并记录总耗时
-        total_time_ms = (time.time() - start_time) * 1000
         logger.info(f"搜索完成: user_id={request_data.user_id}, "
                     f"结果数量={result_count}, "
                     f"耗时={total_time_ms:.2f}ms")
@@ -813,7 +782,8 @@ async def search_endpoint(request_data: SearchRequest, background_tasks: Backgro
 
     except Exception as e:
         # 计算响应时间戳
-        response_timestamp = int(time.time())
+        response_timestamp = int(time.time() * 1000)
+        total_time_ms = (time.perf_counter() - start_time) * 1000
 
         # 记录错误（HTTPException 的 str() 为空串，需取 detail 保留错误详情）
         error_message = getattr(e, 'detail', str(e))
@@ -843,9 +813,8 @@ async def search_endpoint(request_data: SearchRequest, background_tasks: Backgro
             "goods_codes": []
         }
 
-        # 添加后台任务存储错误日志
-        background_tasks.add_task(
-            log_search_async,
+        # 抛出 HTTPException 后 FastAPI 不会执行原响应的后台任务。
+        await log_search_async(
             application=request_data.application,
             user_id=request_data.user_id,
             channelno=request_data.channelno,
@@ -856,6 +825,7 @@ async def search_endpoint(request_data: SearchRequest, background_tasks: Backgro
             response_params=response_params,
             request_timestamp=request_timestamp,
             response_timestamp=response_timestamp,
+            latency_ms=round(total_time_ms),
             status="failed",
             error_message=error_message,
             result_count=0
@@ -945,11 +915,9 @@ async def health_check():
     """健康检查接口"""
     try:
         # 检查数据库连接
-        connection = get_mysql_connection()
-        cursor = connection.cursor()
-        cursor.execute("SELECT 1")
-        cursor.close()
-        connection.close()
+        with closing(get_mysql_connection()) as connection:
+            with closing(connection.cursor()) as cursor:
+                cursor.execute("SELECT 1")
         db_status = "healthy"
     except Exception as e:
         logger.error(f"数据库健康检查失败: {e}")

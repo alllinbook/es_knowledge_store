@@ -86,7 +86,6 @@ class NacosConfigManager:
         except Exception as e:
             error_msg = f"初始化Nacos客户端失败: {str(e)}"
             _logger.error(error_msg)
-            self._send_alert(error_msg)
             raise
 
     def _load_config(self):

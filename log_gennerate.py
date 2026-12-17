@@ -22,7 +22,8 @@ async def log_search_async(
         response_timestamp: int,
         status: str = "success",
         error_message: Optional[str] = None,
-        result_count: int = 0
+        result_count: int = 0,
+        latency_ms: Optional[int] = None
 ):
     """
     异步存储搜索日志到MySQL
@@ -41,14 +42,15 @@ async def log_search_async(
         status: 状态（success/failed）
         error_message: 错误信息
         result_count: 结果数量
+        latency_ms: 服务端用单调时钟测得的耗时（毫秒）
     """
     try:
         # 生成日志ID和请求ID
         log_id = f"LOG_{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
         request_id = f"REQ_{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
 
-        # 计算延迟
-        latency_ms = (response_timestamp - request_timestamp)
+        if latency_ms is None:
+            latency_ms = response_timestamp - request_timestamp
 
         # 创建日志记录
         search_log = SearchLog(
