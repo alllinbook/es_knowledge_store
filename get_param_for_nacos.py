@@ -145,6 +145,7 @@ class NacosConfigManager:
         }
     def get_knowledge_store_config(self) -> Dict[str, Any]:
         return {
+            "search_backend": self.config.get("knowledge_store").get("search_backend", "opensearch"),
             "host": self.config.get("knowledge_store").get("host"),
             "table_name": self.config.get("knowledge_store").get("table_name"),
         }

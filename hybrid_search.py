@@ -1,11 +1,8 @@
 import time
-import ast
-import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-import requests
-from typing import List, Any
+from contextlib import closing, contextmanager
+from typing import Optional
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from starlette.concurrency import run_in_threadpool
 import uvicorn
@@ -16,15 +13,16 @@ from get_param_for_nacos import config_manager, env
 from dbutils.pooled_db import PooledDB
 import pymysql
 from pymysql import cursors
-from class_model import (FilterModel,
-                         SearchRequest,
-                         ResultItem,
+from class_model import (SearchRequest,
                          ResponseParamModel,
                          SearchResponse,
                          HealthResponse,
                          ServiceInfoResponse,
                          IndexSearchRequest, IndexSearchResponse)
 from concurrent.futures import ThreadPoolExecutor as _EmbeddingExecutor
+from search.base import SearchBackend, SearchBackendError
+from search.opensearch_backend import OpenSearchBackend
+from search.result_mapper import map_search_result_to_response, process_results
 
 # 创建线程池用于执行数据库操作（注意：log_gennerate.py 跨模块引用此变量，不可删除）
 executor = ThreadPoolExecutor(max_workers=10)
@@ -71,575 +69,91 @@ def get_mysql_connection():
     return MYSQL_POOL.connection()
 
 
+@contextmanager
+def _search_errors(operation: str):
+    """将适配层异常转换成原有 HTTP 状态码和错误详情。"""
+    try:
+        yield
+    except HTTPException:
+        raise
+    except SearchBackendError as exc:
+        logger.error("%s失败: %s", operation, exc.detail)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    except Exception as exc:
+        logger.exception("%s失败", operation)
+        raise HTTPException(status_code=500, detail=f"{operation}失败: {exc}") from exc
+
 
 class ProductionHybridSearch:
-    """生产级混合搜索服务（向量召回 + 关键词模糊匹配 + 精确过滤）"""
+    """编排业务查询、商品转换和响应封装，默认使用 OpenSearch。"""
 
-    def __init__(self):
-        # self.default_table_name = "goods_knowledge_02"
-        self.default_table_name = config_manager.get_knowledge_store_config().get("table_name")
-        self.dedupe_field = "goods_code"  # 固定去重字段
+    # 保留已有调用入口，两个查询接口共用同一套转换逻辑。
+    map_search_result_to_response = staticmethod(map_search_result_to_response)
+    _process_results = staticmethod(process_results)
+
+    def __init__(self, backend: Optional[SearchBackend] = None):
         self.top_k = 10
+        self.backend = backend if backend is not None else self._create_backend()
+
+    def _create_backend(self) -> SearchBackend:
+        config = config_manager.get_knowledge_store_config()
+        name = (config.get("search_backend") or "opensearch").strip().lower()
+        if name != "opensearch":
+            raise ValueError(f"不支持的搜索引擎: {name}")
+
         self.vector_search_url = "http://ha-cn-q9w4i0lth01.public.ha.aliyuncs.com/vector-service/multi-query"
         self.index_search_url = "http://ha-cn-q9w4i0lth01.public.ha.aliyuncs.com/vector-service/fetch"
         self.auth_header = "Basic YXpqX2JpZ2RhdGE6ZkkzXmNGMCpsSjEhbw=="
 
-    def map_search_result_to_response(self, data: Any, goods_code: str = '', qudao: str = '') -> ResultItem:
-        """
-        将搜索结果的字段映射到响应格式（支持字典和对象）
-
-        Args:
-            data: 数据（字典或对象）
-            goods_code: 商品编码（从 id 字段获取）
-
-        Returns:
-            ResultItem: 映射后的结果项
-        """
-
-        def get_field_value(field_name, default=''):
-            """通用字段值获取方法"""
-            if isinstance(data, dict):
-                return data.get(field_name, default)
-            elif hasattr(data, field_name):
-                return getattr(data, field_name, default)
-            else:
-                return default
-
-        def safe_int(value, default=0):
-            """安全转换为整数"""
-            if value is None:
-                return default
-            try:
-                # 处理字符串 'null' 的情况
-                if isinstance(value, str) and value.lower() == 'null':
-                    return default
-                return int(float(value))  # 先转float再转int，处理浮点数字符串
-            except (ValueError, TypeError):
-                return default
-
-        def safe_float(value, default=0.0):
-            """安全转换为浮点数"""
-            if value is None:
-                return default
-            try:
-                # 处理字符串 'null' 的情况
-                if isinstance(value, str) and value.lower() == 'null':
-                    return default
-                return float(value)
-            except (ValueError, TypeError):
-                return default
-
-        def safe_str(value, default=''):
-            """安全转换为字符串"""
-            if value is None:
-                return default
-            # 处理字符串 'null' 的情况
-            if isinstance(value, str) and value.lower() == 'null':
-                return default
-            return str(value)
-
-        def parse_json(value, default=None):
-            """安全解析JSON字段：兼容 dict/list 对象、标准JSON字符串、单引号Python字典字符串"""
-            if default is None:
-                default = {}
-            if value is None:
-                return default
-            # 本身就是 dict/list，直接返回（避免 str() 转成单引号 repr）
-            if isinstance(value, (dict, list)):
-                return value
-            if isinstance(value, str):
-                text = value.strip()
-                if not text or text.lower() == 'null':
-                    return default
-                json_err = None
-                try:
-                    return json.loads(text)
-                except (json.JSONDecodeError, ValueError) as e:
-                    json_err = e
-                # 兼容上游模板多拼的 '{,'：如 '"营销语句":"...",{,"租赁方案"' -> 删除多余的 '{,' 后重试
-                if '",{,"' in text:
-                    try:
-                        return json.loads(text.replace('",{,"', '","'))
-                    except (json.JSONDecodeError, ValueError):
-                        pass
-                # 兼容单引号 Python 字典字符串，如 "{'color': 'red'}"
-                try:
-                    parsed = ast.literal_eval(text)
-                    if isinstance(parsed, (dict, list)):
-                        return parsed
-                except (ValueError, SyntaxError):
-                    pass
-                err_pos = getattr(json_err, 'pos', 100)
-                logger.warning(
-                    f"JSON字段解析失败，返回默认值: len={len(text)}, err={json_err}, "
-                    f"around={text[max(0, err_pos - 50):err_pos + 50]!r}"
-                )
-            return default
-
-        def safe_json(value):
-            parsed = parse_json(value)
-            # ResultItem 只接受字符串、字典或 None，数组以 JSON 文本保留。
-            if isinstance(parsed, list):
-                return json.dumps(parsed, ensure_ascii=False)
-            return parsed
-
-        return ResultItem(
-            goods_code=goods_code if goods_code else safe_str(get_field_value('goods_code')),
-            channelno=qudao,
-            merchant_type=safe_str(get_field_value('merchant_type')),
-            leasemoldcode=safe_str(get_field_value('leasemoldcode')),
-            is_relet=safe_str(get_field_value('is_relet')),
-            relet_type=safe_str(get_field_value('relet_type')),
-            category_all=safe_str(get_field_value('category_all')),
-            product_title=safe_str(get_field_value('product_title', ''))[:100],
-            brand_name=safe_str(get_field_value('brand_name')),
-            model_name=safe_str(get_field_value('model_name')),
-            newness_degree=safe_str(get_field_value('newness_degree')),
-            specifications=safe_json(get_field_value('specifications')),
-            send_addr_prov_code=safe_str(get_field_value('send_addr_prov_code')),
-            send_addr_prov_name=safe_str(get_field_value('send_addr_prov_name')),
-            send_addr_city_code=safe_str(get_field_value('send_addr_city_code')),
-            send_addr_city_name=safe_str(get_field_value('send_addr_city_name')),
-            spu_img=safe_str(get_field_value('spu_img')),
-            goods_label=safe_str(get_field_value('goods_label', ''))[:50],
-            marketing_statement=safe_str(get_field_value('marketing_statement')),
-            lease_term=safe_int(get_field_value('lease_term', 0)),
-            lease_amount=safe_float(get_field_value('lease_amount', 0)),
-            goods_message=safe_json(get_field_value('goods_message'))
+        return OpenSearchBackend(
+            table_name=config.get("table_name"),
+            index_search_url=self.index_search_url,
+            vector_search_url=self.vector_search_url,
+            auth_header=self.auth_header,
+            embed=lambda text: get_dense_and_sparse_embeddings(text),
         )
 
     def index_search(self, request_data: IndexSearchRequest) -> IndexSearchResponse:
-        """
-        主键查询，根据goods_code去精确查询
-        :param request_data:
-        :return:
-        """
         request_data.id_query = (request_data.id_query or "").strip() or None
         request_data.text_query = (request_data.text_query or "").strip() or None
-
-        if request_data.id_query is not None and request_data.text_query is None:
-            try:
-                request_body = {
-                    "tableName": self.default_table_name,
-                    "ids": [
-                        f"{request_data.id_query}"
-                    ],
-                    "includeVector": False,
-                    "outputFields": ["goods_code", "product_title", "channelno", "merchant_type", "leasemoldcode",
-                                     "is_relet", "relet_type", "category_all", "brand_name", "model_name",
-                                     "send_addr_prov_name", "send_addr_city_name", "goods_label", "marketing_statement",
-                                     "spu_img", "lowest_day_rent_amount", "highest_day_rent_amount", "newness_degree",
-                                     "specifications", "lease_term", "lease_amount", "goods_message"]
-                }
-                logger.info(f"请求体为：{request_body}")
-                # 构建请求头
-                headers = {
-                    "Authorization": self.auth_header,
-                    "Content-Type": "application/json"
-                }
-                response = requests.post(
-                    self.index_search_url,
-                    headers=headers,
-                    json=request_body,
-                    timeout=30
-                )
-                # 检查响应状态
-                if response.status_code == 200:
-                    processed_results = self._process_results(response.json())
-
-                    # 构建响应
-                    response_obj = IndexSearchResponse(
-                        application=request_data.application,
-                        user_id=request_data.user_id,
-                        request_param=(request_data.id_query if request_data.id_query is not None else request_data.text_query),
-                        response_param=ResponseParamModel(
-                            result=processed_results,
-                            response_timestamp=int(time.time())
-                        )
-                    )
-
-                    logger.info(f"主键搜索完成，返回 {len(processed_results)} 条结果")
-                    return response_obj
-                else:
-                    logger.error(f"主键搜索失败，状态码: {response.status_code}, 响应: {response.text}")
-                    raise HTTPException(
-                        status_code=response.status_code,
-                        detail=f"主键搜索服务错误: {response.text}"
-                    )
-
-            except HTTPException:
-                raise
-            except requests.exceptions.Timeout as e:
-                logger.error(f"主键搜索请求超时: {e}", exc_info=True)
-                raise HTTPException(status_code=504, detail=f"主键搜索请求超时: {str(e)}")
-            except requests.exceptions.ConnectionError as e:
-                logger.error(f"主键搜索连接失败: {e}", exc_info=True)
-                raise HTTPException(status_code=502, detail=f"主键搜索连接失败: {str(e)}")
-            except requests.exceptions.RequestException as e:
-                logger.error(f"主键搜索请求异常: {e}", exc_info=True)
-                raise HTTPException(status_code=502, detail=f"主键搜索请求失败: {str(e)}")
-            except Exception as e:
-                logger.error(f"主键搜索失败: {e}", exc_info=True)
-                raise HTTPException(status_code=500, detail=f"主键搜索失败: {str(e)}")
-        elif request_data.id_query is None and request_data.text_query is not None:
-            try:
-                # 生成稠密和稀疏向量（并发调用）
-                query_embedding, (indices_list, values_list) = get_dense_and_sparse_embeddings(request_data.text_query)
-
-                queries = []
-                queries.append({
-                    "indexName": "goods_message_str_vector",
-                    "vector": query_embedding,
-                    "sparseData": {
-                        "count": [len(indices_list)],
-                        "indices": indices_list,
-                        "values": values_list
-                    },
-                    "namespace": request_data.channelno or "h5_zhifubao",
-                    "weight": 1
-                })
-                logger.info(f"添加查询文本向量: {request_data.text_query}")
-
-                request_body = {
-                    "tableName": self.default_table_name,
-                    "queries": queries,
-                    "mode": "min",
-                    "topK": 1,
-                    "includeVector": False,
-                    "outputFields": [
-                        "goods_code", "product_title", "channelno", "merchant_type", "leasemoldcode",
-                        "is_relet", "relet_type", "category_all", "brand_name", "model_name",
-                        "send_addr_prov_name", "send_addr_city_name", "goods_label", "marketing_statement",
-                        "spu_img", "lowest_day_rent_amount", "highest_day_rent_amount", "newness_degree",
-                        "specifications", "lease_term", "lease_amount", "goods_message"  # 添加更多字段用于结果映射
-                    ],
-
-                    "proxima.hnsw.searcher.max_scan_ratio": 1,
-                    "order": "DESC"
-                }
-
-                # 构建请求头
-                headers = {
-                    "Authorization": self.auth_header,
-                    "Content-Type": "application/json"
-                }
-                # 发送POST请求到向量搜索服务
-                response = requests.post(
-                    self.vector_search_url,
-                    headers=headers,
-                    json=request_body,
-                    timeout=30
-                )
-                # 检查响应状态
-                if response.status_code == 200:
-                    processed_results = self._process_results(response.json())
-
-                    # 构建响应
-                    response_obj = IndexSearchResponse(
-                        application=request_data.application,
-                        user_id=request_data.user_id,
-                        request_param=(request_data.id_query if request_data.id_query is not None else request_data.text_query),
-                        response_param=ResponseParamModel(
-                            result=processed_results,
-                            response_timestamp=int(time.time())
-                        )
-                    )
-
-                    logger.info(f"商品名搜索完成，返回 {len(processed_results)} 条结果")
-                    return response_obj
-                else:
-                    logger.error(f"商品名搜索失败，状态码: {response.status_code}, 响应: {response.text}")
-                    raise HTTPException(
-                        status_code=response.status_code,
-                        detail=f"商品名搜索服务错误: {response.text}"
-                    )
-            except HTTPException:
-                raise
-            except requests.exceptions.Timeout as e:
-                logger.error(f"商品名搜索请求超时: {e}", exc_info=True)
-                raise HTTPException(status_code=504, detail=f"商品名搜索请求超时: {str(e)}")
-            except requests.exceptions.ConnectionError as e:
-                logger.error(f"商品名搜索连接失败: {e}", exc_info=True)
-                raise HTTPException(status_code=502, detail=f"商品名搜索连接失败: {str(e)}")
-            except requests.exceptions.RequestException as e:
-                logger.error(f"商品名搜索请求异常: {e}", exc_info=True)
-                raise HTTPException(status_code=502, detail=f"商品名搜索请求失败: {str(e)}")
-            except Exception as e:
-                logger.error(f"商品名搜索失败: {e}", exc_info=True)
-                raise HTTPException(status_code=500, detail=f"商品名搜索失败: {str(e)}")
-        else:
+        if bool(request_data.id_query) == bool(request_data.text_query):
             raise HTTPException(status_code=400, detail="id_query 和 text_query 必须且只能提供一个非空值")
 
-
-
-
-
-    def hybrid_search(self, request_data: SearchRequest) -> SearchResponse:
-        """
-        混合搜索方法（向量召回 + 关键词模糊匹配 + 精确过滤）
-
-        Args:
-            request_data: 搜索请求数据
-        Returns:
-            SearchResponse: 搜索响应
-        """
-        try:
-            top_k = request_data.return_top_k or self.top_k
-
-            # 构建向量查询列表
-            queries = []
-
-            # 1. 处理查询文本和关键词的向量
-            if request_data.request_param.query:
-                query_text = request_data.request_param.query
-                if request_data.request_param.key_word:
-                    query_text += f" {request_data.request_param.key_word}"
-                if request_data.request_param.filter and request_data.request_param.filter.model_name:
-                    query_text += f" {request_data.request_param.filter.model_name}"
-                if request_data.request_param.filter and request_data.request_param.filter.newness_degree:
-                    query_text += f" {request_data.request_param.filter.newness_degree}"
-                if request_data.request_param.filter and request_data.request_param.filter.brand_name:
-                    query_text += f" {request_data.request_param.filter.brand_name}"
-                if request_data.request_param.filter and request_data.request_param.filter.type_name:
-                    query_text += f" {request_data.request_param.filter.type_name}"
-
-                # 生成稠密和稀疏向量（并发调用）
-                query_embedding, (indices_list, values_list) = get_dense_and_sparse_embeddings(query_text)
-
-                queries.append({
-                    "indexName": "goods_message_str_vector",
-                    "vector": query_embedding,
-                    "sparseData": {
-                        "count": [len(indices_list)],
-                        "indices": indices_list,
-                        "values": values_list
-                    },
-                    "namespace": request_data.channelno or "h5_zhifubao",
-                    "weight": 1.0
-                })
-                logger.info(f"添加查询文本向量: {query_text}")
-
-            # 2. 处理型号名称的向量
-            if (request_data.request_param.filter and
-                    request_data.request_param.filter.model_name):
-                model_name = request_data.request_param.filter.model_name
-
-                # 生成稠密和稀疏向量（并发调用）
-                model_embedding, (model_indices, model_values) = get_dense_and_sparse_embeddings(model_name)
-
-                queries.append({
-                    "indexName": "model_name_vector",
-                    "vector": model_embedding,
-                    "sparseData": {
-                        "count": [len(model_indices)],
-                        "indices": model_indices,
-                        "values": model_values
-                    },
-                    "namespace": request_data.channelno or "h5_zhifubao",
-                    "weight": 1.0
-                })
-                logger.info(f"添加型号名称向量: {model_name}")
-
-
-            # 构建过滤条件
-            filter_conditions = []
-
-
-            # 添加新旧程度\品牌过滤过滤
-            if request_data.request_param.filter:
-                if request_data.request_param.filter.brand_name:
-                    brand_name = request_data.request_param.filter.brand_name
-                    # 如果只有一个品牌，直接添加
-                    if len(brand_name) == 1:
-                        filter_conditions.append(f"brand_name='{brand_name[0]}'")
-                    else:
-                        # 多个新旧程度使用 OR 连接
-                        brand_conditions = [f"brand_name='{brand}'" for brand in brand_name]
-                        filter_conditions.append(f"({' OR '.join(brand_conditions)})")
-                if request_data.request_param.filter.newness_degree:
-                    newness_degree = request_data.request_param.filter.newness_degree
-                    # 如果只有一个类目，直接添加
-                    if len(newness_degree) == 1:
-                        filter_conditions.append(f"newness_degree='{newness_degree[0]}'")
-                    else:
-                        # 多个类目使用 OR 连接
-                        type_canditions = [f"newness_degree='{newness}'" for newness in newness_degree]
-                        filter_conditions.append(f"({' OR '.join(type_canditions)})")
-                if request_data.request_param.filter.type_name:
-                    type_name = request_data.request_param.filter.type_name
-                    if len(type_name) == 1:
-                        filter_conditions.append(f"type_name='{type_name[0]}'")
-                    else:
-                        # 多个类目使用 OR 连接
-                        type_name_item_canditions = [f"type_name='{type_name_item}'" for type_name_item in type_name]
-                        filter_conditions.append(f"({' OR '.join(type_name_item_canditions)})")
-
-                if request_data.request_param.filter.lease_term:
-                    lease_term_list = request_data.request_param.filter.lease_term
-                    # 如果只有一个类目，直接添加
-                    if len(lease_term_list) == 1:
-                        filter_conditions.append(f"contain(lease_term_vector,'{int(lease_term_list[0])}')")
-                    else:
-                        lease_term_str = '|'.join(map(str, lease_term_list))
-                        filter_conditions.append(f"contain(lease_term_vector,'{lease_term_str}')")
-                if not request_data.request_param.filter.lease_term\
-                    and request_data.request_param.filter.min_day_rent_amount:
-                    lowest_day_rent_amount = float(request_data.request_param.filter.min_day_rent_amount)
-                    filter_conditions.append(f"highest_day_rent_amount >= {lowest_day_rent_amount}")
-                if not request_data.request_param.filter.lease_term \
-                        and request_data.request_param.filter.max_day_rent_amount:
-                    max_day_rent_amount = float(request_data.request_param.filter.max_day_rent_amount)
-                    filter_conditions.append(f"highest_day_rent_amount <= {max_day_rent_amount}")
-                if not request_data.request_param.filter.lease_term \
-                        and request_data.request_param.filter.min_total_rent_amount:
-                    min_total_rent_amount = float(request_data.request_param.filter.min_total_rent_amount)
-                    filter_conditions.append(f" total_amount_max >= {min_total_rent_amount}")
-                if not request_data.request_param.filter.lease_term \
-                        and request_data.request_param.filter.max_total_rent_amount:
-                    max_total_rent_amount = float(request_data.request_param.filter.max_total_rent_amount)
-                    filter_conditions.append(f" total_amount_max <= {max_total_rent_amount}")
-
-
-                # # 添加三级渠道过滤
-                # if request_data.leasemoldcode:
-                #     if len(request_data.leasemoldcode) == 1:
-                #         filter_conditions.append(f"leasemoldcode='{request_data.leasemoldcode[0]}'")
-                #     else:
-                #         leasemold_conditions = [f"leasemoldcode='{code}'" for code in request_data.leasemoldcode]
-                #         filter_conditions.append(f"({' OR '.join(leasemold_conditions)})")
-                # 添加商户合作类型过滤
-                if request_data.request_param.filter.merchant_type:
-                    merchant_type = str(request_data.request_param.filter.merchant_type)
-                    filter_conditions.append(f"merchant_type = '{merchant_type}'")
-
-                # 添加发货城市过滤
-                if request_data.request_param.filter.send_addr_city_name:
-                    send_addr_city_name = str(request_data.request_param.filter.send_addr_city_name)
-                    filter_conditions.append(f"send_addr_city_name = '{send_addr_city_name}'")
-
-            # 构建请求体
-            request_body = {
-                "tableName": self.default_table_name,
-                "queries": queries,
-                "mode": "min",
-                "topK": top_k,
-                "includeVector": False,
-                "outputFields": [
-                    "goods_code", "product_title", "channelno", "merchant_type", "leasemoldcode",
-                    "is_relet", "relet_type", "category_all", "brand_name", "model_name",
-                    "send_addr_prov_name", "send_addr_city_name", "goods_label", "marketing_statement",
-                    "spu_img", "lowest_day_rent_amount", "highest_day_rent_amount", "newness_degree",
-                    "specifications", "lease_term", "lease_amount", "goods_message"  # 添加更多字段用于结果映射
-                ],
-
-                "proxima.hnsw.searcher.max_scan_ratio": 1,
-                "order": "DESC"
-            }
-            logger.info(f"有过滤条件，添加到请求体{filter_conditions}")
-
-            # 如果有过滤条件，添加到请求体
-            if filter_conditions:
-                request_body["filter"] = " AND ".join(filter_conditions)
-                logger.info(f"添加过滤条件: {request_body['filter']}")
-
-            # 构建请求头
-            headers = {
-                "Authorization": self.auth_header,
-                "Content-Type": "application/json"
-            }
-
-            # logger.info(f"发送向量搜索请求: {self.vector_search_url}")
-            # logger.info(f"请求体: {json.dumps(request_body, ensure_ascii=False)}")
-
-            # 发送POST请求到向量搜索服务
-            response = requests.post(
-                self.vector_search_url,
-                headers=headers,
-                json=request_body,
-                timeout=30
+        operation = "主键搜索" if request_data.id_query else "商品名搜索"
+        with _search_errors(operation):
+            if request_data.id_query:
+                raw = self.backend.search_by_id(request_data.id_query, request_data.channelno)
+            else:
+                raw = self.backend.search_by_text(request_data.text_query, request_data.channelno)
+            results = self._process_results(raw)
+            logger.info("%s完成，返回 %d 条结果", operation, len(results))
+            return IndexSearchResponse(
+                application=request_data.application,
+                user_id=request_data.user_id,
+                request_param=request_data.id_query or request_data.text_query,
+                response_param=ResponseParamModel(
+                    result=results, response_timestamp=int(time.time())
+                ),
             )
 
-            # 检查响应状态
-            if response.status_code == 200:
-                processed_results = self._process_results(response.json())[:top_k]
-
-                # 构建响应
-                response_obj = SearchResponse(
-                    application=request_data.application,
-                    user_id=request_data.user_id,
-                    channelno=request_data.channelno,
-                    request_param=request_data.request_param,
-                    leasemoldcode=request_data.leasemoldcode,
-                    response_param=ResponseParamModel(
-                        result=processed_results,
-                        response_timestamp=int(time.time())
-                    )
-                )
-
-                logger.info(f"混合搜索完成，返回 {len(processed_results)} 条结果")
-                return response_obj
-            else:
-                logger.error(f"向量搜索失败，状态码: {response.status_code}, 响应: {response.text}")
-                raise HTTPException(
-                    status_code=response.status_code,
-                    detail=f"向量搜索服务错误: {response.text}"
-                )
-
-        except HTTPException:
-            raise
-        except requests.exceptions.Timeout as e:
-            logger.error(f"向量搜索请求超时: {e}", exc_info=True)
-            raise HTTPException(status_code=504, detail=f"向量搜索请求超时: {str(e)}")
-        except requests.exceptions.ConnectionError as e:
-            logger.error(f"向量搜索连接失败: {e}", exc_info=True)
-            raise HTTPException(status_code=502, detail=f"向量搜索连接失败: {str(e)}")
-        except requests.exceptions.RequestException as e:
-            logger.error(f"向量搜索请求异常: {e}", exc_info=True)
-            raise HTTPException(status_code=502, detail=f"向量搜索请求失败: {str(e)}")
-        except Exception as e:
-            logger.error(f"混合搜索失败: {e}", exc_info=True)
-            raise HTTPException(status_code=500, detail=f"混合搜索失败: {str(e)}")
-
-    def _process_results(self, raw_results: Any) -> List[ResultItem]:
-        """校验响应结构，隔离无效商品，并按首次成功转换的顺序去重。"""
-        if isinstance(raw_results, str):
-            try:
-                raw_results = json.loads(raw_results)
-            except ValueError as exc:
-                raise HTTPException(status_code=502, detail="搜索服务响应格式异常") from exc
-
-        if not isinstance(raw_results, dict) or not isinstance(raw_results.get("result"), list):
-            raise HTTPException(status_code=502, detail="搜索服务响应格式异常")
-
-        items = raw_results["result"]
-        processed = []
-        seen_goods_codes = set()
-        for index, item in enumerate(items):
-            try:
-                if not isinstance(item, dict):
-                    raise ValueError("商品记录格式异常")
-                fields = item.get("fields", {})
-                if not isinstance(fields, dict):
-                    raise ValueError("商品字段格式异常")
-                goods_code = item.get("id") or fields.get("goods_code")
-                if not isinstance(goods_code, str) or not goods_code.strip():
-                    raise ValueError("商品编码无效")
-                if goods_code in seen_goods_codes:
-                    continue
-
-                result_item = self.map_search_result_to_response(
-                    fields, goods_code, item.get("namespace", "")
-                )
-            except Exception as exc:
-                logger.warning("跳过无效商品 index=%d error=%s", index, type(exc).__name__)
-                continue
-
-            processed.append(result_item)
-            seen_goods_codes.add(goods_code)
-
-        if items and not processed:
-            raise HTTPException(status_code=502, detail="搜索服务返回的商品全部解析失败")
-        return processed
+    def hybrid_search(self, request_data: SearchRequest) -> SearchResponse:
+        with _search_errors("混合搜索"):
+            top_k = request_data.return_top_k or self.top_k
+            raw = self.backend.hybrid_search(
+                request_data.request_param, request_data.channelno, top_k
+            )
+            results = self._process_results(raw)[:top_k]
+            logger.info("混合搜索完成，返回 %d 条结果", len(results))
+            return SearchResponse(
+                application=request_data.application,
+                user_id=request_data.user_id,
+                channelno=request_data.channelno,
+                request_param=request_data.request_param,
+                leasemoldcode=request_data.leasemoldcode,
+                response_param=ResponseParamModel(
+                    result=results, response_timestamp=int(time.time())
+                ),
+            )
 
 
 # 创建FastAPI应用和搜索实例
