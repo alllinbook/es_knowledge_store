@@ -148,7 +148,6 @@ class NacosConfigManager:
         return {
             "host": self.config.get("knowledge_store").get("host"),
             "table_name": self.config.get("knowledge_store").get("table_name"),
-            "is_debug": self.config.get("knowledge_store").get("is_debug"),
         }
 
 

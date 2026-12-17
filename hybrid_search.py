@@ -2,19 +2,15 @@ import time
 import ast
 import json
 import logging
-import random
 from concurrent.futures import ThreadPoolExecutor
 import requests
-from typing import Dict, List, Optional, Any, Union
-from alibabacloud_ha3engine_vector.client import Client
-from alibabacloud_ha3engine_vector.models import Config
+from typing import List, Any
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from starlette.concurrency import run_in_threadpool
 import uvicorn
 
 from ai_search_open_platform import text_to_embedding
 from ai_search_open_platform_sparse import text_to_sparse
-import numpy as np
 from get_param_for_nacos import config_manager, env
 from dbutils.pooled_db import PooledDB
 import pymysql
@@ -27,7 +23,6 @@ from class_model import (FilterModel,
                          HealthResponse,
                          ServiceInfoResponse,
                          IndexSearchRequest, IndexSearchResponse)
-from calculate_weight import calculate_complete_weights
 from concurrent.futures import ThreadPoolExecutor as _EmbeddingExecutor
 
 # 创建线程池用于执行数据库操作（注意：log_gennerate.py 跨模块引用此变量，不可删除）
@@ -59,14 +54,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# 初始化客户端
-config = Config(
-    endpoint="http://ha-cn-q9w4i0lth01.public.ha.aliyuncs.com",
-    access_user_name="azj_bigdata",
-    access_pass_word="fI3^cF0*lJ1!o"
-)
-client = Client(config)
-
 # Mysql 连接池配置
 MYSQL_POOL = PooledDB(
     creator=pymysql,
@@ -87,8 +74,7 @@ def get_mysql_connection():
 class ProductionHybridSearch:
     """生产级混合搜索服务（向量召回 + 关键词模糊匹配 + 精确过滤）"""
 
-    def __init__(self, client: Client):
-        self.client = client
+    def __init__(self):
         # self.default_table_name = "goods_knowledge_02"
         self.default_table_name = config_manager.get_knowledge_store_config().get("table_name")
         self.dedupe_field = "goods_code"  # 固定去重字段
@@ -96,67 +82,6 @@ class ProductionHybridSearch:
         self.vector_search_url = "http://ha-cn-q9w4i0lth01.public.ha.aliyuncs.com/vector-service/multi-query"
         self.index_search_url = "http://ha-cn-q9w4i0lth01.public.ha.aliyuncs.com/vector-service/fetch"
         self.auth_header = "Basic YXpqX2JpZ2RhdGE6ZkkzXmNGMCpsSjEhbw=="
-
-    def get_random_value(self, value_list: Optional[List[Any]]) -> Optional[Any]:
-        """
-        从列表中随机选择一个值
-        Args:
-            value_list: 值列表
-        Returns:
-            随机选择的值，如果列表为空返回None
-        """
-        if not value_list:
-            return None
-        return random.choice(value_list)
-
-    def num_list_to_vector(self, num_list: List[Union[int, float]], decimals: int = 10) -> List[float]:
-        """
-        将数字列表转换为统计特征向量
-
-        Args:
-            num_list: 输入的数字列表
-            decimals: 保留的小数位数
-
-        Returns:
-            List[float]: 统计特征向量 [最小值, 最大值, 平均值, 标准差, 1/4分位数, 中位数, 3/4分位数]
-        """
-        if not num_list:
-            # 返回默认向量（全零）
-            return [0.0] * 7
-
-        try:
-            # 确保所有元素都是数字类型
-            num_list = [float(x) for x in num_list]
-
-            # 计算各种统计量，并转换为Python原生类型
-            min_val = float(np.min(num_list))
-            max_val = float(np.max(num_list))
-            mean_val = float(np.mean(num_list))
-            std_val = float(np.std(num_list))
-            q1 = float(np.percentile(num_list, 25))  # 1/4分位数
-            median = float(np.median(num_list))  # 中位数
-            q3 = float(np.percentile(num_list, 75))  # 3/4分位数
-
-            # 生成统计量数组并四舍五入
-            statistics_array = [
-                round(min_val, decimals),
-                round(max_val, decimals),
-                round(mean_val, decimals),
-                round(std_val, decimals),
-                round(q1, decimals),
-                round(median, decimals),
-                round(q3, decimals)
-            ]
-
-            logger.info(f"数字列表 {num_list} 转换为统计向量: {statistics_array}")
-            return statistics_array
-
-        except Exception as e:
-            logger.error(f"数字列表转换向量失败，列表: {num_list}，错误: {str(e)}")
-            # 返回默认向量作为降级方案
-            return [0.0] * 7
-
-
 
     def map_search_result_to_response(self, data: Any, goods_code: str = '', qudao: str = '') -> ResultItem:
         """
@@ -490,7 +415,7 @@ class ProductionHybridSearch:
                         "values": values_list
                     },
                     "namespace": request_data.channelno or "h5_zhifubao",
-                    "weight": calculate_complete_weights(request_data.request_param.model_dump()).get("query")
+                    "weight": 1.0
                 })
                 logger.info(f"添加查询文本向量: {query_text}")
 
@@ -511,7 +436,7 @@ class ProductionHybridSearch:
                         "values": model_values
                     },
                     "namespace": request_data.channelno or "h5_zhifubao",
-                    "weight": calculate_complete_weights(request_data.request_param.model_dump()).get("model_name")
+                    "weight": 1.0
                 })
                 logger.info(f"添加型号名称向量: {model_name}")
 
@@ -756,7 +681,7 @@ app = FastAPI(
     version="1.0.0"
 )
 
-search_engine = ProductionHybridSearch(client)
+search_engine = ProductionHybridSearch()
 
 @app.post("/api/index_search", response_model=IndexSearchResponse, summary="主键搜索",
           description="按照goods_code精确返回商品信息")
@@ -819,13 +744,6 @@ async def search_endpoint(request_data: SearchRequest, background_tasks: Backgro
         response_data = await run_in_threadpool(search_engine.hybrid_search, request_data)
 
         logger.info(f"接口响应数据: {response_data.model_dump()}")
-
-        if config_manager.get_knowledge_store_config().get("is_debug") == 1:
-            config_debug = ["CP101012025090205","CP105012025121245","CP108012025121247","CP106012025121246","CP104012025121244","CP103012025121243","CP109012025121248","CP501012025120501","CP303012025090303","CP1213213012025111301","CP1213213012025111202","CP101012025090806","CP303012025102202","CP101012025092508","CP101012025092507","CP203012025092506","CP102012025091202","CP903012024091044","CP101012025090606","CP101012025090605","CP101012025090604","CP101012025090603","CP101012025090602","CP101012025090601","P0000036201","CP303012025032005","CP303012025081501","CP303012025051201","CP205012025081201","CP101012025050902","CP103012025060402","CP101012025071401","CP203012025080402","CP501012025071802","ID20230711153151071","CP110012025052801","CP101012025052001","P0000066608","ID2024012318321701","CP103012025060401","CP201012025011001","CP501012025042301","CP101012024120211","CP102012024091201","CP110012024091202","CP201012025032109","CP203012025032108","CP202012025032107","CP101012024120301","CP119012025030572","ID20240613144003064C7","CP112012024091890","ID2024051410041607","ID2024051410041607C4","ID20240523105847048","P0000103501","ID2024051410041606C10","ID2024051410041606","CP997022024110745","CP214012024121002","CP696012024120503","CP696012024120502"]
-            for i in range(len(response_data.response_param.result)):
-                response_data.response_param.result[i].goods_code = random.choice(config_debug)
-                logger.info("debug已经打开了,这是debug数据")
-
 
         # 计算响应时间戳
         response_timestamp = int(time.time()*1000)
